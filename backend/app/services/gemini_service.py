@@ -1,12 +1,38 @@
 import json
 import logging
 import re
-from typing import Dict, Any, Optional
+from typing import Any
+
 import httpx
+
 from backend.app.config import settings
 from backend.app.schemas import ExplainResponse
 
 logger = logging.getLogger(__name__)
+
+GEMINI_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "answer": {"type": "STRING"},
+        "scientific_rationale": {"type": "STRING"},
+        "practical_tip": {"type": "STRING"},
+        "safety_boundary": {"type": "STRING"},
+        "source_reference": {"type": "STRING"},
+    },
+    "required": [
+        "answer",
+        "scientific_rationale",
+        "practical_tip",
+        "safety_boundary",
+        "source_reference",
+    ],
+}
+
+LANGUAGE_INSTRUCTIONS: dict[str, str] = {
+    "en": "Respond in clear, plain English.",
+    "hi": "Respond in clear, natural Hindi (Devanagari script) while keeping scientific pollutant terms understandable.",
+    "hinglish": "Respond in warm, easy-to-read conversational Hinglish (Hindi in Roman script mixed with simple English).",
+}
 
 SYSTEM_PROMPT = """
 You are GharKaGod AI, a senior environmental health educator and clean-air coach for households navigating winter smog in South Asia.
@@ -31,7 +57,7 @@ Output strictly valid JSON with the following structure:
 }
 """
 
-def sanitize_user_input(text: Optional[str]) -> str:
+def sanitize_user_input(text: str | None) -> str:
     """Strip malicious prompt injection attempts and control characters."""
     if not text:
         return ""
@@ -44,7 +70,7 @@ def get_deterministic_fallback_explanation(
     action_key: str,
     title: str,
     category: str,
-    household_context: Dict[str, Any]
+    household_context: dict[str, Any]
 ) -> ExplainResponse:
     """
     High-quality deterministic fallback that runs whenever Gemini API is unavailable,
@@ -52,7 +78,7 @@ def get_deterministic_fallback_explanation(
     """
     city = household_context.get("city", "your city")
     
-    fallbacks: Dict[str, Dict[str, str]] = {
+    fallbacks: dict[str, dict[str, str]] = {
         "ELIMINATE_ANGITHI_ENCLOSED_HEATING": {
             "answer": (
                 f"In winter in {city}, keeping warm is essential, but burning coal or an unvented angithi inside a closed bedroom "
@@ -155,27 +181,60 @@ def get_deterministic_fallback_explanation(
         is_ai_generated=False
     )
 
+def _extract_response_json(result_json: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract structured JSON from Gemini candidates, ignoring thought parts and code fences."""
+    candidates = result_json.get("candidates", [])
+    if not candidates:
+        return None
+    parts = candidates[0].get("content", {}).get("parts", [])
+    text_fragments = [
+        part.get("text", "")
+        for part in parts
+        if isinstance(part, dict) and not part.get("thought") and part.get("text")
+    ]
+    raw_text = "".join(text_fragments).strip()
+    if not raw_text:
+        return None
+
+    # Strip optional markdown JSON fences
+    if raw_text.startswith("```"):
+        raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE | re.DOTALL).strip()
+
+    parsed = json.loads(raw_text)
+    if not isinstance(parsed, dict) or not parsed.get("answer"):
+        return None
+    return parsed
+
+
+def _candidate_models() -> list[str]:
+    """Return primary model followed by deduplicated fallback models."""
+    ordered = [settings.GEMINI_MODEL, *settings.GEMINI_FALLBACK_MODELS]
+    return list(dict.fromkeys(m for m in ordered if m))
+
+
 async def explain_recommendation_with_gemini(
     action_key: str,
     title: str,
     category: str,
     household_trigger: str,
-    household_context: Dict[str, Any],
-    user_question: Optional[str] = None
+    household_context: dict[str, Any],
+    user_question: str | None = None,
+    language_preference: str = "en",
 ) -> ExplainResponse:
     """
-    Calls Google Gemini API using structured JSON schema.
-    If API key is missing, invalid, or external call times out, gracefully returns
+    Calls Google Gemini API using structured JSON schema with automatic model failover.
+    If API key is missing, invalid, or all models fail/time out, gracefully returns
     the verified deterministic explanation with `is_ai_generated=False`.
     """
     clean_question = sanitize_user_input(user_question)
     api_key = settings.GEMINI_API_KEY.strip()
 
     if not api_key:
-        logger.info("GEMINI_API_KEY not configured. Using deterministic evidence fallback.")
+        logger.warning("GEMINI_API_KEY not configured. Using deterministic evidence fallback.")
         return get_deterministic_fallback_explanation(action_key, title, category, household_context)
 
-    # Prompt construction
+    language_note = LANGUAGE_INSTRUCTIONS.get(language_preference, LANGUAGE_INSTRUCTIONS["en"])
+
     prompt_payload = {
         "action_title": title,
         "action_key": action_key,
@@ -184,52 +243,71 @@ async def explain_recommendation_with_gemini(
         "household_city": household_context.get("city", "Unknown"),
         "dwelling_type": household_context.get("dwelling_type", "apartment"),
         "has_vulnerabilities": (
-            household_context.get("has_elderly_or_infants", False) or
-            household_context.get("has_respiratory_conditions", False)
+            household_context.get("has_elderly_or_infants", False)
+            or household_context.get("has_respiratory_conditions", False)
         ),
-        "user_followup_question": clean_question or "Please explain why this action is effective for our home and how to do it easily."
+        "language_instruction": language_note,
+        "user_followup_question": (
+            clean_question
+            or "Please explain why this action is effective for our home and how to do it easily."
+        ),
     }
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{settings.GEMINI_MODEL}:generateContent?key={api_key}"
-    
-    headers = {"Content-Type": "application/json"}
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": api_key,
+    }
     body = {
+        "systemInstruction": {
+            "parts": [{"text": SYSTEM_PROMPT}],
+        },
         "contents": [
             {
                 "role": "user",
                 "parts": [
-                    {"text": SYSTEM_PROMPT},
                     {"text": f"Context and Action Details:\n{json.dumps(prompt_payload, indent=2)}"}
-                ]
+                ],
             }
         ],
         "generationConfig": {
             "responseMimeType": "application/json",
+            "responseSchema": GEMINI_RESPONSE_SCHEMA,
             "temperature": 0.2,
-            "maxOutputTokens": 800
-        }
+            "maxOutputTokens": 1500,
+        },
     }
 
-    try:
-        async with httpx.AsyncClient(timeout=float(settings.GEMINI_TIMEOUT_SECONDS)) as client:
-            resp = await client.post(url, json=body, headers=headers)
-            if resp.status_code == 200:
-                result_json = resp.json()
-                candidates = result_json.get("candidates", [])
-                if candidates:
-                    text_content = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "")
-                    parsed = json.loads(text_content)
-                    return ExplainResponse(
-                        action_key=action_key,
-                        title=title,
-                        answer=parsed.get("answer", ""),
-                        scientific_rationale=parsed.get("scientific_rationale", ""),
-                        practical_tip=parsed.get("practical_tip", ""),
-                        safety_boundary=parsed.get("safety_boundary", ""),
-                        source_reference=parsed.get("source_reference", "Authoritative Health Guidelines"),
-                        is_ai_generated=True
+    async with httpx.AsyncClient(timeout=float(settings.GEMINI_TIMEOUT_SECONDS)) as client:
+        for model_name in _candidate_models():
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+            try:
+                resp = await client.post(url, json=body, headers=headers)
+                if resp.status_code != 200:
+                    logger.warning(
+                        "Gemini model '%s' returned HTTP %s: %s",
+                        model_name,
+                        resp.status_code,
+                        resp.text[:300],
                     )
-    except Exception as exc:
-        logger.warning("Gemini API call failed or timed out: %s. Using deterministic fallback.", exc)
+                    continue
 
+                parsed = _extract_response_json(resp.json())
+                if not parsed:
+                    logger.warning("Gemini model '%s' returned empty or unparseable JSON payload.", model_name)
+                    continue
+
+                return ExplainResponse(
+                    action_key=action_key,
+                    title=title,
+                    answer=str(parsed.get("answer", "")),
+                    scientific_rationale=str(parsed.get("scientific_rationale", "")),
+                    practical_tip=str(parsed.get("practical_tip", "")),
+                    safety_boundary=str(parsed.get("safety_boundary", "")),
+                    source_reference=str(parsed.get("source_reference", "Authoritative Health Guidelines")),
+                    is_ai_generated=True,
+                )
+            except (httpx.HTTPError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                logger.warning("Gemini model '%s' call failed: %s", model_name, exc)
+
+    logger.error("All Gemini models failed. Falling back to deterministic evidence response.")
     return get_deterministic_fallback_explanation(action_key, title, category, household_context)

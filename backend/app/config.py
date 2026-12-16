@@ -1,6 +1,5 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from typing import List
-import os
+
 
 class Settings(BaseSettings):
     PROJECT_NAME: str = "GharKaGod"
@@ -16,7 +15,7 @@ class Settings(BaseSettings):
     DATABASE_URL: str = "sqlite:///./gharkagod.db"
     
     # CORS
-    CORS_ORIGINS: List[str] = [
+    CORS_ORIGINS: list[str] = [
         "http://localhost:5173",
         "http://127.0.0.1:5173",
         "http://localhost:3000",
@@ -26,9 +25,14 @@ class Settings(BaseSettings):
     ]
     
     # Gemini GenAI
-    GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
-    GEMINI_MODEL: str = "gemini-2.5-flash"
-    GEMINI_TIMEOUT_SECONDS: int = 10
+    GEMINI_API_KEY: str = ""
+    GEMINI_MODEL: str = "gemini-3.1-flash-lite"
+    GEMINI_FALLBACK_MODELS: list[str] = [
+        "gemini-flash-latest",
+        "gemini-flash-lite-latest",
+        "gemini-2.5-flash",
+    ]
+    GEMINI_TIMEOUT_SECONDS: int = 25
     
     # Outdoor Environmental Provider
     OPEN_METEO_AQI_URL: str = "https://air-quality-api.open-meteo.com/v1/air-quality"

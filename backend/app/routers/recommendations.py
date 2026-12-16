@@ -69,7 +69,8 @@ async def explain_recommendation(
         category=rec.category,
         household_trigger=rec.household_trigger,
         household_context=household_context,
-        user_question=explain_req.question
+        user_question=explain_req.question,
+        language_preference=explain_req.language_preference or "en",
     )
 
     return explanation

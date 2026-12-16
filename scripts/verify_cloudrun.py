@@ -99,7 +99,8 @@ def run_cloudrun_verification():
         )
         assert res_explain.status_code == 200, f"Explain failed: {res_explain.text}"
         exp_data = res_explain.json()
-        print(f"✓ 9. GenAI Contextualizer verified: Safety Boundary='{exp_data['safety_boundary']}'")
+        assert exp_data["is_ai_generated"] is True, f"AI returned deterministic fallback instead of live Gemini output: {exp_data}"
+        print(f"✓ 9. Live Gemini GenAI Contextualizer verified (is_ai_generated=True): Safety Boundary='{exp_data['safety_boundary']}'")
 
         # 10. Impact Tracker
         res_actions = client.get(f"/api/v1/households/{household_id}/tracker/actions", headers=auth_headers)
